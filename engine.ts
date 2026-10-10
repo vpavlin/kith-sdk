@@ -146,8 +146,11 @@ export function foldBook(bookId: string, log: Event[]): FoldedBook {
     // enter the folded book.
     const signed = isSigned(e);
     if (!signed || !verifyEventCached(e)) continue;
+    // Other members wrote these: a payload that isn't an object, or an id that isn't a string, is
+    // skipped. Mirrors kith_engine.hpp (where a wrong-typed read would crash the desktop module).
+    const p = e.payload;
+    const id: string = p && typeof p === "object" && !Array.isArray(p) && typeof p.id === "string" ? p.id : "";
     if (e.type === ET.CONTACT_SET) {
-      const id: string = e.payload?.id ?? "";
       if (!id || tombstones.has(id)) continue; // tombstone terminal
       const c: any = { ...e.payload };
       const creating = !contacts.has(id);
@@ -156,7 +159,6 @@ export function foldBook(bookId: string, log: Event[]): FoldedBook {
       c.authorAddr = e.hlc.dev || e.dev;
       contacts.set(id, c);
     } else if (e.type === ET.CONTACT_DEL) {
-      const id: string = e.payload?.id ?? "";
       if (!id) continue;
       tombstones.add(id);
       contacts.delete(id);
