@@ -1,0 +1,19 @@
+{
+  "name": "kith-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Kith's address-book engine for React Native apps: contact books, the event-log fold, storage, sync over Loam, encryption, vCard",
+  "license": "MIT OR Apache-2.0",
+  "main": "contacts.ts",
+  "peerDependencies": {
+    "expo-crypto": "~57.0.0",
+    "expo-secure-store": "~57.0.0",
+    "@react-native-async-storage/async-storage": "2.2.0",
+    "react-native": "0.86.0",
+    "react": "19.2.3",
+    "base64-js": "^1.5.1",
+    "@noble/curves": "^1.9.7",
+    "@noble/hashes": "^1.8.0",
+    "@noble/ciphers": "^2.2.0"
+  }
+}
