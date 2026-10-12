@@ -57,7 +57,7 @@ Kith owns who a person is; your app owns what it does with them (Kith ADR 0007).
 The fold in `engine.ts` must stay identical to Kith's C++ fold. Change both together: commit here first,
 then bump this submodule in the Kith repo and run its parity tests there.
 
-Consumers: the Kith app, [Frequencies](https://github.com/vpavlin/frequencies).
+Consumers: the Kith app, [Freequencies](https://github.com/vpavlin/freequencies).
 
 ## Licence
 
