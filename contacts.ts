@@ -13,7 +13,8 @@ import { Event, ET, Clock, eventToJson, eventFromJson, foldBook } from "./engine
 import { utf8Bytes, utf8Decode } from "./utf8";
 import { getIdentity, getAddress, signEvent } from "./identity";
 import * as sync from "./kith-sync";
-import { buildInitial, respond } from "./catchup";
+import { buildInitial, respond, isRoot } from "./catchup";
+import { Pacer, Recent } from "./pace";
 
 // ── device identity (SDS senderId + event author) ───────────────────────────
 // The identity is a secp256k1 keypair (identity.ts); its ADDRESS ("0x…") is the
@@ -55,6 +56,7 @@ async function mkEvent(type: string, payload: any): Promise<Event> {
 // send that fails or never lands is covered by RBSR catch-up / store sync.
 async function publishAndApply(bookId: string, e: Event): Promise<void> {
   await store.appendEvent(bookId, e);
+  paceOf(bookId).changed(Date.now());
   notifyChange();
   void sync.sendEvent(bookId, JSON.stringify(eventToJson(e))).catch(() => {});
 }
@@ -72,14 +74,14 @@ async function serveLog(bookId: string): Promise<void> {
     await sync.sendEvent(bookId, JSON.stringify(eventToJson(e))).catch(() => {});
   }
 }
-// A round-OPENING fp (no lo/hi: a peer's buildInitial) is answered at most once per
-// (peer, book) per 10 s — every peer re-asks on start and at 9/24 s, and several
-// devices answering each of those in full floods the channel. Recursive sub-range
-// fp/ids/need steps of a round in progress are never throttled.
+// A round-OPENING fp (isRoot: whole range, addressed to nobody) is answered at most once
+// per (peer, book) per 10 s — several devices answering each of a peer's rounds in full
+// floods the channel. Recursive sub-range fp/ids/need steps of a round in progress are
+// never throttled.
 const OPEN_FP_EVERY_MS = 10_000;
 const lastOpenFp = new Map<string, number>();
 function throttleOpeningFp(bookId: string, msg: any): boolean {
-  if (msg.t !== "fp" || msg.lo !== undefined || msg.hi !== undefined) return false;
+  if (!isRoot(msg)) return false;
   const k = bookId + "|" + String(msg.from ?? "");
   const now = Date.now();
   const last = lastOpenFp.get(k);
@@ -87,6 +89,15 @@ function throttleOpeningFp(bookId: string, msg: any): boolean {
   lastOpenFp.set(k, now);
   return false;
 }
+
+// Paced catch-up (loam-sync ADR 0021): under RLN every publish comes out of one per-device
+// budget shared by every app, so a book opens a round when its Pacer (Trickle) says so, not
+// on a fixed timer. Recent dedupes the ids we ask for / serve when several peers answer.
+const paces = new Map<string, Pacer>();
+const asked = new Map<string, Recent>();
+const served = new Map<string, Recent>();
+function paceOf(bookId: string): Pacer { let p = paces.get(bookId); if (!p) { p = new Pacer(); paces.set(bookId, p); } return p; }
+function recentOf(m: Map<string, Recent>, bookId: string): Recent { let r = m.get(bookId); if (!r) { r = new Recent(); m.set(bookId, r); } return r; }
 
 async function sendSyncReq(bookId: string): Promise<void> {
   const msg = buildInitial(await store.getLog(bookId), deviceId);
@@ -151,18 +162,28 @@ sync.setEventHandler((bookId, eventJson) => {
         const msg: any = e.payload;
         if (!msg || !msg.t) { await serveLog(bookId); return; }
         if (throttleOpeningFp(bookId, msg)) return;
+        const now = Date.now();
         const step = respond(await store.getLog(bookId), msg, deviceId);
+        if (isRoot(msg)) {
+          // A peer's round that matches our log speaks for us this interval; one that
+          // differs means somebody is behind, so rounds get frequent again.
+          if (step.replies.length || step.serve.length) paceOf(bookId).heardDifferent(msg, now);
+          else paceOf(bookId).heardSame();
+        }
+        const serveIds = new Set(recentOf(served, bookId).fresh(step.serve.map((ev) => ev.id), now));
         for (const ev of step.serve)
-          await sync.sendEvent(bookId, JSON.stringify(eventToJson(ev))).catch(() => {});
-        for (const r of step.replies)
+          if (serveIds.has(ev.id)) await sync.sendEvent(bookId, JSON.stringify(eventToJson(ev))).catch(() => {});
+        for (const r of step.replies) {
+          if (r.t === "need") { r.ids = recentOf(asked, bookId).fresh(r.ids, now); if (!r.ids.length) continue; }
           await sync.sendEvent(bookId, JSON.stringify(eventToJson(await mkEvent(ET.SYNC_REQ, r)))).catch(() => {});
+        }
         return;
       }
       (await ensureClock()).receive(e.hlc); // advance past the ingested cause
       // requireMember: a book removed from this device must not be recreated by a
       // late event still in flight. Idempotent (dedup by id).
       const isNew = await store.appendEvent(bookId, e, { requireMember: true });
-      if (isNew) notifyChange();
+      if (isNew) { paceOf(bookId).changed(Date.now()); notifyChange(); }
     } catch (err) {
       // Malformed event → ignore. A storage failure is NOT swallowed silently: the
       // store refused to write (nothing clobbered) — log it; the UI surfaces it on refresh.
@@ -185,6 +206,7 @@ export async function createBook(name: string): Promise<Book> {
 export async function deleteBook(bookId: string): Promise<void> {
   sync.leaveBook(bookId); // stop routing its topic first, so no event recreates the log
   await store.removeBook(bookId);
+  paces.delete(bookId); asked.delete(bookId); served.delete(bookId); nonEmpty.delete(bookId);
   notifyChange();
 }
 
@@ -228,6 +250,7 @@ export async function joinFromInvite(link: string): Promise<Book | null> {
   await store.upsertReg({ id: inv.bookId, key: inv.key, name: inv.name || "Shared book" });
   await sync.joinBook(inv.bookId, inv.key);
   await sendSyncReq(inv.bookId).catch(() => {}); // just joined — pull history
+  paceOf(inv.bookId).reset(Date.now());          // ...and rounds stay frequent until converged
   notifyChange();
   const books = await store.listBooks();
   return books.find((b) => b.id === inv.bookId) || null;
@@ -252,12 +275,10 @@ export async function startSyncing(shared?: boolean, onStatus?: (s: string) => v
     shared: useShared,
     onStatus,
   });
-  // Catch-up: ask peers to re-serve each book's log. Retried a few times to beat
-  // a still-forming mesh (a dropped first SYNC_REQ otherwise = no history).
-  const askAll = () => { for (const b of regs.filter((r) => r.key)) sendSyncReq(b.id).catch(() => {}); };
-  askAll();
-  setTimeout(askAll, 9000);
-  setTimeout(askAll, 24000);
+  // Catch-up: one round per book now; a dropped first request is covered by the
+  // Pacer's early rounds (no fixed 0/9/24 s ladder: 3 publishes per book under RLN).
+  const now = Date.now();
+  for (const b of regs.filter((r) => r.key)) { paceOf(b.id).reset(now); sendSyncReq(b.id).catch(() => {}); }
   // Reliable history: pull every joined book's log straight from the fleet
   // store. SYNC_REQ only re-serves from a LIVE peer (which a phone often can't
   // reach), whereas the store always has it.
@@ -267,20 +288,40 @@ export async function startSyncing(shared?: boolean, onStatus?: (s: string) => v
   startReconcile();
 }
 
-// Periodic catch-up while the app is in the foreground, and one round on every return to it. The
+// Paced catch-up while the app is in the foreground, and one round on every return to it. The
 // startup rounds alone left anything missed afterwards (sent while the app wasn't approved in Loam,
-// while offline, while Loam was down) unrecovered until kith restarted. Each round is a small
-// fingerprint per book; only missing events move. Same cadence as scala.
-const RECONCILE_MS = 45_000;
+// while offline, while Loam was down) unrecovered until kith restarted. A 5 s tick asks each
+// book's Pacer: rounds every 7.5–15 s after a start/join/foreground/change, backing off to one
+// per 10 min (1 min while a book is empty), skipped when a peer already said the same.
+const PACE_TICK_MS = 5000;
 let reconcileTimer: ReturnType<typeof setInterval> | null = null;
 let appStateSub: { remove: () => void } | null = null;
+let tickBusy = false;
+const nonEmpty = new Set<string>(); // books known to hold events (reading a log parses all of it)
+async function paceTick(): Promise<void> {
+  if (AppState.currentState !== "active" || tickBusy) return;   // idle in the background
+  tickBusy = true;
+  try {
+    const now = Date.now();
+    for (const b of await store.getRegistry()) {
+      if (!b.key) continue;
+      if (!nonEmpty.has(b.id) && (await store.getLog(b.id)).length) nonEmpty.add(b.id);
+      if (paceOf(b.id).due(now, !nonEmpty.has(b.id))) sendSyncReq(b.id).catch(() => {});
+    }
+  } finally { tickBusy = false; }
+}
 async function reconcileAll(): Promise<void> {
-  if (AppState.currentState !== "active") return;   // idle in the background
-  for (const b of await store.getRegistry()) if (b.key) sendSyncReq(b.id).catch(() => {});
+  if (AppState.currentState !== "active") return;
+  const now = Date.now();
+  for (const b of await store.getRegistry()) {
+    if (!b.key) continue;
+    paceOf(b.id).reset(now);
+    sendSyncReq(b.id).catch(() => {});
+  }
 }
 function startReconcile(): void {
   if (reconcileTimer) return;   // idempotent — startSyncing can run again after a retry
-  reconcileTimer = setInterval(() => { reconcileAll().catch(() => {}); }, RECONCILE_MS);
+  reconcileTimer = setInterval(() => { paceTick().catch(() => {}); }, PACE_TICK_MS);
   appStateSub = AppState.addEventListener("change", (st) => { if (st === "active") reconcileAll().catch(() => {}); });
 }
 
