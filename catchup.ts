@@ -9,7 +9,7 @@
 // (logos-sync docs/PARITY.md), or a phone and a desktop silently fail to converge.
 import { sha256 } from "@noble/hashes/sha2.js";
 import { utf8ToBytes, bytesToHex } from "@noble/hashes/utils.js";
-import { Event } from "./engine";
+import type { Event } from "./engine";
 
 // Order-independent range fingerprint: XOR of SHA-256(id) over 32 bytes, then
 // SHA-256(acc ‖ uint32_be(count))[0..16], hex. Identical bytes to the C++ mirror.
@@ -33,9 +33,9 @@ function idsInRange(ids: string[], lo: string | undefined, hi: string | undefine
   return ids.filter((id) => (lo === undefined || id > lo) && (hi === undefined || id <= hi));
 }
 
-export interface FpMsg { v: 2; t: "fp"; from: string; lo?: string; hi?: string; bounds: string[]; fps: string[] }
-export interface IdsMsg { v: 2; t: "ids"; from: string; lo?: string; hi?: string; ids: string[] }
-export interface NeedMsg { v: 2; t: "need"; from: string; ids: string[] }
+export interface FpMsg { v: 2; t: "fp"; from: string; to?: string; lo?: string; hi?: string; bounds: string[]; fps: string[] }
+export interface IdsMsg { v: 2; t: "ids"; from: string; to?: string; lo?: string; hi?: string; ids: string[] }
+export interface NeedMsg { v: 2; t: "need"; from: string; to?: string; ids: string[] }
 export type CatchupMsg = FpMsg | IdsMsg | NeedMsg;
 
 function buildFp(from: string, ids: string[], lo: string | undefined, hi: string | undefined, buckets: number): FpMsg {
@@ -65,10 +65,27 @@ export interface Step {
   serve: Event[]; // events to publish (the peer lacks these)
 }
 
-/** Pure state-machine step for one incoming reconciliation message. */
+// A frame comes from other peers, so its shape is checked first (loam-sync frameWellFormed).
+export function frameWellFormed(x: any): boolean {
+  if (!x || typeof x !== "object" || Array.isArray(x)) return false;
+  const optStr = (k: string) => x[k] === undefined || typeof x[k] === "string";
+  const strs = (k: string) => Array.isArray(x[k]) && x[k].every((v: any) => typeof v === "string");
+  if (typeof x.t !== "string" || !optStr("from") || !optStr("to") || !optStr("lo") || !optStr("hi")) return false;
+  if (x.t === "fp") return strs("fps") && strs("bounds") && (x.fps.length === 0 || x.bounds.length + 1 >= x.fps.length);
+  if (x.t === "ids" || x.t === "need") return strs("ids");
+  return true;
+}
+/** The fp that opens a round (whole range, to everyone), not a reply. */
+export function isRoot(m: any): boolean {
+  return frameWellFormed(m) && m.t === "fp" && m.lo === undefined && m.hi === undefined && m.to === undefined;
+}
+
+/** Pure state-machine step for one incoming reconciliation message. Replies carry `to` (the asker);
+ *  a frame addressed to somebody else is ignored (loam-sync ADR 0021). */
 export function respond(myEvents: Event[], msg: any, me: string, threshold = 8, buckets = 8): Step {
   const step: Step = { replies: [], serve: [] };
-  if (!msg || msg.from === me) return step;
+  if (!frameWellFormed(msg) || msg.from === me) return step;
+  if (msg.to !== undefined && msg.to !== me) return step;
   const byId = new Map(myEvents.map((e) => [e.id, e]));
   const mine = sortedIds(myEvents);
 
@@ -100,5 +117,6 @@ export function respond(myEvents: Event[], msg: any, me: string, threshold = 8, 
   } else if (msg.t === "need") {
     for (const id of (msg as NeedMsg).ids) { const e = byId.get(id); if (e) step.serve.push(e); }
   }
+  if (msg.from) for (const r of step.replies) r.to = msg.from;
   return step;
 }
